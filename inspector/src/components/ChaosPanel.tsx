@@ -1,9 +1,15 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { Zap } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Download, Upload, Zap } from "lucide-react";
 import { ChaosConfigUpdate, ChaosSnapshot } from "../types";
-import { resetChaos, updateChaos } from "../lib/api";
+import {
+  ChaosProfileError,
+  exportChaosProfile,
+  parseChaosProfile,
+  resetChaos,
+  updateChaos,
+} from "../lib/api";
 import { cn } from "../lib/cn";
 import Switch from "./Switch";
 import SegmentedControl from "./SegmentedControl";
@@ -47,6 +53,8 @@ export default function ChaosPanel({
   const [applying, setApplying] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [importErrors, setImportErrors] = useState<ChaosProfileError[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (initialChaos) {
@@ -121,6 +129,50 @@ export default function ChaosPanel({
     } finally {
       setResetting(false);
     }
+  };
+
+  const currentConfig = (): ChaosConfigUpdate => ({
+    enabled,
+    target_prefix: targetPrefix,
+    latency_ms: latencyMs,
+    error_rate: errorRate,
+    error_status: errorStatus,
+    error_message: errorMessage,
+    corrupt_json: corruptJson,
+  });
+
+  const handleExport = () => {
+    setImportErrors([]);
+    exportChaosProfile(currentConfig());
+    setFeedback("Profile exported.");
+    setTimeout(() => setFeedback(null), 2200);
+  };
+
+  const handleImportFile = async (file: File | undefined) => {
+    if (!file) return;
+    setFeedback(null);
+    const text = await file.text().catch(() => null);
+    if (text === null) {
+      setImportErrors([{ field: "file", message: "Could not read file." }]);
+      return;
+    }
+    const result = parseChaosProfile(text);
+    if (!result.ok) {
+      setImportErrors(result.errors);
+      return;
+    }
+    // Load into the form only; faults are never armed until Apply Rules.
+    setImportErrors([]);
+    setEnabled(result.config.enabled);
+    setTargetPrefix(result.config.target_prefix);
+    setErrorStatus(result.config.error_status);
+    setLatencyMs(result.config.latency_ms);
+    setErrorRate(result.config.error_rate);
+    setCorruptJson(result.config.corrupt_json);
+    setErrorMessage(result.config.error_message);
+    setFeedback(
+      `Profile${result.name ? ` "${result.name}"` : ""} loaded. Click Apply Rules to activate.`
+    );
   };
 
   const applyPreset = (
@@ -218,6 +270,64 @@ export default function ChaosPanel({
         </div>
       </div>
 
+      {/* 1b. Profile import / export */}
+      <div className="px-3.5 py-3 space-y-2">
+        <div className="flex items-center justify-between">
+          <span className="block font-sans text-[10px] font-medium uppercase tracking-wider text-text-muted">
+            Profile
+          </span>
+          <span className="font-mono text-[10px] text-text-muted">JSON</span>
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={handleExport}
+            className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
+          >
+            <Download
+              className="h-3 w-3 shrink-0 text-text-muted"
+              strokeWidth={1.75}
+            />
+            <span className="truncate">Export Profile</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="flex h-7 items-center justify-center gap-1 rounded-[4px] border border-border-subtle bg-canvas px-1.5 font-sans text-[11px] font-medium text-text-primary transition-colors hover:border-border-strong hover:bg-elevated cursor-pointer"
+          >
+            <Upload
+              className="h-3 w-3 shrink-0 text-text-muted"
+              strokeWidth={1.75}
+            />
+            <span className="truncate">Import Profile</span>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="application/json,.json"
+            className="hidden"
+            aria-label="Import chaos profile JSON"
+            onChange={(e) => {
+              void handleImportFile(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </div>
+        {importErrors.length > 0 && (
+          <ul
+            role="alert"
+            className="space-y-0.5 rounded-[4px] border border-status-5xx/40 bg-status-5xx/[0.06] px-2 py-1.5 font-mono text-[11px] text-status-5xx"
+          >
+            {importErrors.map((err, i) => (
+              <li key={`${err.field}-${i}`}>
+                <span className="font-semibold">{err.field}</span>:{" "}
+                {err.message}
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
       {/* 2. 3 Compact One-Click Presets */}
       <div className="px-3.5 py-3 space-y-2">
         <span className="block font-sans text-[10px] font-medium uppercase tracking-wider text-text-muted">
@@ -274,7 +384,11 @@ export default function ChaosPanel({
             </span>
           </div>
           <SegmentedControl
-            options={PREFIX_OPTIONS}
+            options={
+              PREFIX_OPTIONS.some((o) => o.value === targetPrefix)
+                ? PREFIX_OPTIONS
+                : [...PREFIX_OPTIONS, { label: targetPrefix, value: targetPrefix }]
+            }
             value={targetPrefix}
             onChange={(val) => setTargetPrefix(String(val))}
             className="w-full justify-between"
@@ -290,7 +404,14 @@ export default function ChaosPanel({
             <span className="font-mono text-[10px] text-text-muted">HTTP</span>
           </div>
           <SegmentedControl
-            options={STATUS_OPTIONS}
+            options={
+              STATUS_OPTIONS.some((o) => o.value === errorStatus)
+                ? STATUS_OPTIONS
+                : [
+                    ...STATUS_OPTIONS,
+                    { label: String(errorStatus), value: errorStatus },
+                  ]
+            }
             value={errorStatus}
             onChange={(val) => setErrorStatus(Number(val))}
             className="w-full justify-between"
@@ -312,7 +433,7 @@ export default function ChaosPanel({
         <div className="px-0.5">
           <Slider
             min={0}
-            max={5000}
+            max={Math.max(5000, latencyMs)}
             step={50}
             value={latencyMs}
             onChange={(val) => setLatencyMs(val)}

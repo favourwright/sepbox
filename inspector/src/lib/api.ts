@@ -436,3 +436,195 @@ export function generateCurl(params: {
   }
   return cmd;
 }
+
+/* ------------------------------------------------------------------ */
+/* Chaos fault profile import / export                                 */
+/* ------------------------------------------------------------------ */
+
+export const CHAOS_PROFILE_VERSION = 1;
+
+export interface ChaosProfileError {
+  field: string;
+  message: string;
+}
+
+export type ChaosProfileResult =
+  | { ok: true; config: ChaosConfigUpdate; name?: string }
+  | { ok: false; errors: ChaosProfileError[] };
+
+const CHAOS_PROFILE_FIELDS = [
+  "enabled",
+  "target_prefix",
+  "latency_ms",
+  "error_rate",
+  "error_status",
+  "error_message",
+  "corrupt_json",
+] as const;
+
+/**
+ * Parses and validates a Chaos Fault Profile. Accepts either the wrapped
+ * `{ version, name?, config }` envelope or a bare config object. Ranges mirror
+ * the engine's `ChaosConfigUpdate` model so an imported profile can always be
+ * applied. Missing fields fall back to idle defaults; unknown keys are ignored.
+ */
+export function parseChaosProfile(text: string): ChaosProfileResult {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return {
+      ok: false,
+      errors: [{ field: "file", message: "Not valid JSON." }],
+    };
+  }
+
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return {
+      ok: false,
+      errors: [{ field: "file", message: "Profile must be a JSON object." }],
+    };
+  }
+
+  const root = raw as Record<string, unknown>;
+  let name: string | undefined;
+  let source = root;
+
+  if ("config" in root) {
+    if (
+      typeof root.config !== "object" ||
+      root.config === null ||
+      Array.isArray(root.config)
+    ) {
+      return {
+        ok: false,
+        errors: [{ field: "config", message: "config must be an object." }],
+      };
+    }
+    if (
+      root.version !== undefined &&
+      root.version !== CHAOS_PROFILE_VERSION
+    ) {
+      return {
+        ok: false,
+        errors: [
+          {
+            field: "version",
+            message: `Unsupported profile version (expected ${CHAOS_PROFILE_VERSION}).`,
+          },
+        ],
+      };
+    }
+    if (typeof root.name === "string" && root.name.trim()) {
+      name = root.name.trim().slice(0, 64);
+    }
+    source = root.config as Record<string, unknown>;
+  } else if (!CHAOS_PROFILE_FIELDS.some((f) => f in root)) {
+    return {
+      ok: false,
+      errors: [
+        { field: "file", message: "No chaos fields found in profile." },
+      ],
+    };
+  }
+
+  const errors: ChaosProfileError[] = [];
+  const config: ChaosConfigUpdate = {
+    enabled: false,
+    target_prefix: "/sep",
+    latency_ms: 0,
+    error_rate: 0,
+    error_status: 503,
+    error_message: "Injected SEPBox chaos fault",
+    corrupt_json: false,
+  };
+
+  const bad = (field: string, message: string) =>
+    errors.push({ field, message });
+
+  if ("enabled" in source) {
+    if (typeof source.enabled === "boolean") config.enabled = source.enabled;
+    else bad("enabled", "enabled must be true or false.");
+  }
+
+  if ("corrupt_json" in source) {
+    if (typeof source.corrupt_json === "boolean")
+      config.corrupt_json = source.corrupt_json;
+    else bad("corrupt_json", "corrupt_json must be true or false.");
+  }
+
+  if ("target_prefix" in source) {
+    const v = source.target_prefix;
+    if (typeof v !== "string" || !v.trim()) {
+      bad("target_prefix", "target_prefix must be a non-empty string.");
+    } else {
+      const trimmed = v.trim();
+      const prefixed = trimmed.startsWith("/") ? trimmed : `/${trimmed}`;
+      if (prefixed.length > 128)
+        bad("target_prefix", "target_prefix must be 128 characters or fewer.");
+      else config.target_prefix = prefixed;
+    }
+  }
+
+  if ("latency_ms" in source) {
+    const v = source.latency_ms;
+    if (typeof v !== "number" || !Number.isInteger(v))
+      bad("latency_ms", "latency_ms must be a whole number of milliseconds.");
+    else if (v < 0) bad("latency_ms", "latency_ms cannot be negative.");
+    else if (v > 10000) bad("latency_ms", "latency_ms must be 10000 or less.");
+    else config.latency_ms = v;
+  }
+
+  if ("error_rate" in source) {
+    const v = source.error_rate;
+    if (typeof v !== "number" || !Number.isFinite(v))
+      bad("error_rate", "error_rate must be a number.");
+    else if (v < 0 || v > 1)
+      bad("error_rate", "error_rate must be between 0 and 1.");
+    else config.error_rate = v;
+  }
+
+  if ("error_status" in source) {
+    const v = source.error_status;
+    if (typeof v !== "number" || !Number.isInteger(v))
+      bad("error_status", "error_status must be an integer HTTP code.");
+    else if (v < 400 || v > 599)
+      bad("error_status", "error_status must be between 400 and 599.");
+    else config.error_status = v;
+  }
+
+  if ("error_message" in source) {
+    const v = source.error_message;
+    if (typeof v !== "string" || !v.trim())
+      bad("error_message", "error_message must be a non-empty string.");
+    else if (v.trim().length > 255)
+      bad("error_message", "error_message must be 255 characters or fewer.");
+    else config.error_message = v.trim();
+  }
+
+  if (errors.length > 0) return { ok: false, errors };
+  return { ok: true, config, name };
+}
+
+/** Downloads the given chaos config as a versioned, shareable JSON profile. */
+export function exportChaosProfile(
+  config: ChaosConfigUpdate,
+  name?: string
+): void {
+  const profile = {
+    version: CHAOS_PROFILE_VERSION,
+    ...(name ? { name } : {}),
+    config,
+  };
+  const blob = new Blob([JSON.stringify(profile, null, 2) + "\n"], {
+    type: "application/json",
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "sepbox-chaos-profile.json";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
