@@ -65,6 +65,7 @@ pub enum DataKey {
     TotalDeposits,
     TotalWithdrawals,
     TotalFees,
+    WithdrawnFees,
     Settlement(BytesN<32>),
 }
 
@@ -105,6 +106,14 @@ pub struct VaultPaused {
     pub paused: bool,
 }
 
+#[contractevent(topics = ["vault", "fees"])]
+pub struct FeesWithdrawn {
+    #[topic]
+    pub recipient: Address,
+    pub amount: i128,
+    pub remaining_fees: i128,
+}
+
 #[contractevent(topics = ["vault", "operator"])]
 pub struct OperatorRotated {
     pub new_operator: Address,
@@ -125,6 +134,20 @@ impl AnchorVaultContract {
             return Err(VaultError::NotInitialized);
         }
         Ok(())
+    }
+
+    fn accrued_fees(env: &Env) -> i128 {
+        let total: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::TotalFees)
+            .unwrap_or(0);
+        let withdrawn: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::WithdrawnFees)
+            .unwrap_or(0);
+        total.saturating_sub(withdrawn)
     }
 
     fn require_not_paused(env: &Env) -> Result<(), VaultError> {
@@ -163,6 +186,7 @@ impl AnchorVaultContract {
         store.set(&DataKey::TotalDeposits, &0_i128);
         store.set(&DataKey::TotalWithdrawals, &0_i128);
         store.set(&DataKey::TotalFees, &0_i128);
+        store.set(&DataKey::WithdrawnFees, &0_i128);
         Self::extend_instance(&env);
 
         VaultInitialized {
@@ -383,6 +407,70 @@ impl AnchorVaultContract {
 
         VaultPaused { paused }.publish(&env);
         Ok(())
+    }
+
+    /// Sweeps accrued settlement fees to `recipient`. Admin-only.
+    ///
+    /// Deliberately not gated by `require_not_paused`: pausing halts operational settlement
+    /// flows, while fee sweeping stays available to the admin during incidents or migrations.
+    /// The amount is capped by `TotalFees - WithdrawnFees` and by the live token balance, so
+    /// it can never be used to drain principal liquidity reserves beyond accrued fees.
+    pub fn withdraw_fees(env: Env, recipient: Address, amount: i128) -> Result<i128, VaultError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(VaultError::NotInitialized)?;
+        admin.require_auth();
+
+        if amount <= 0 {
+            return Err(VaultError::InvalidAmount);
+        }
+
+        let accrued = Self::accrued_fees(&env);
+        if amount > accrued {
+            return Err(VaultError::InsufficientLiquidity);
+        }
+
+        let token_addr: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Token)
+            .ok_or(VaultError::NotInitialized)?;
+        let token_client = token::Client::new(&env, &token_addr);
+        let vault_addr = env.current_contract_address();
+        if amount > token_client.balance(&vault_addr) {
+            return Err(VaultError::InsufficientLiquidity);
+        }
+
+        let withdrawn: i128 = env
+            .storage()
+            .instance()
+            .get(&DataKey::WithdrawnFees)
+            .unwrap_or(0);
+        let next_withdrawn = withdrawn.checked_add(amount).ok_or(VaultError::Overflow)?;
+
+        token_client.transfer(&vault_addr, &recipient, &amount);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::WithdrawnFees, &next_withdrawn);
+        Self::extend_instance(&env);
+
+        let remaining_fees = accrued - amount;
+        FeesWithdrawn {
+            recipient,
+            amount,
+            remaining_fees,
+        }
+        .publish(&env);
+        Ok(remaining_fees)
+    }
+
+    /// Returns fees accrued by settlements that have not yet been swept by the admin.
+    pub fn get_accrued_fees(env: Env) -> Result<i128, VaultError> {
+        Self::require_initialized(&env)?;
+        Ok(Self::accrued_fees(&env))
     }
 
     /// Rotates the authorized anchor settlement operator key.
